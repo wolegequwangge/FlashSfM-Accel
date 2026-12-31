@@ -1,3 +1,4 @@
+# Modified in this fork for e-means tile selection and bidirectional voting.
 """Images -> features -> verified pairs. Everything stays on the GPU."""
 
 import torch, ctypes, time
@@ -60,22 +61,70 @@ def extract(images, K=4096, B=16, peak=0.02 / 3, edge=10.0, ori=2):
     return kp, de.half().mul_(1 / 512.0), cn
 
 
-def vote(desc, cnt, k=512, tile=8, ratio=0.8, maxd=0.7):
-    """all-pairs preemptive matching with the k coarsest features"""
+def _candidate_tiles(d, cnt, tile=8, top=16, nearby=2):
+    """Keep nearby tiles and the union of both directions' top distant tiles."""
+    from torch.nn.functional import normalize, pad
+
+    n, k, dim = d.shape
+    b = (n + tile - 1) // tile
+    if b <= top + nearby + 1:
+        return torch.ones(b, b, device=d.device, dtype=torch.bool).triu()
+    valid = torch.arange(k, device=d.device) < cnt[:, None]
+    train = normalize(d[::8][valid[::8]].float(), dim=1)
+    words = 4096
+    if len(train) < words:
+        return torch.ones(b, b, device=d.device, dtype=torch.bool).triu()
+
+    from faiss.contrib.e_means.e_means_torch import Emeans
+
+    em = Emeans(d=dim, k=words, nepochs=3., spherical=True, seed=42,
+                assignment_backend="native", capture_assignments=False)
+    em._automatic = False  # Torch 2.7 lacks the BF16 addmm out_dtype option.
+    em.train(train)
+    vocab = normalize(em.centroids.float(), dim=1).half().T.contiguous()
+    labels = torch.cat([(x @ vocab).max(1).indices for x in d.reshape(-1, dim).split(16384)])
+    hist = torch.zeros((n, words), device=d.device)
+    hist.scatter_add_(1, labels.view(n, k), valid.float())
+    idf = ((n + 1) / (1 + (hist > 0).sum(0))).log()
+    h = normalize(hist.sqrt() * idf, dim=1)
+    a = b * tile - n
+    scores = pad(h @ h.T, (0, a, 0, a), value=-1).view(b, tile, b, tile).amax((1, 3))
+    i = torch.arange(b, device=d.device)
+    keep = (i[:, None] - i).abs() <= nearby
+    scores.masked_fill_(keep, -torch.inf)
+    keep.scatter_(1, scores.topk(top, dim=1).indices, True)
+    return (keep | keep.T).triu()
+
+
+def vote(desc, cnt, k=512, tile=8, ratio=0.8, maxd=0.7, emeans_bidir=False):
+    """Preemptive matching, optionally with e-means pruning and two-way voting."""
     N = desc.shape[0]
     d = desc[:, :k]
     c = cnt.clamp(max=k)
     V = torch.zeros(N, N, dtype=torch.int32, device=DEV)
+    if emeans_bidir:
+        if (k, tile, ratio, maxd) != (512, 8, 0.8, 0.7):
+            raise ValueError("Bidirectional voting uses 512 features, 8-image tiles and the default thresholds")
+        assert d.shape == (N, 512, 128) and d.dtype == torch.half and c.dtype == torch.int32
+        assert torch.cuda.current_stream() == torch.cuda.default_stream()
+        tiles = (_candidate_tiles(d, c).nonzero() * tile).tolist()
+        reverse = torch.zeros_like(V)
+    else:
+        tiles = ((a, b) for a in range(0, N, tile) for b in range(a, N, tile))
     S = torch.empty(tile * k, tile * k, dtype=torch.half, device=DEV)
     full = d.reshape(N * k, 128)
-    for a in range(0, N, tile):
+    for a, b in tiles:
         A = full[a * k : (a + tile) * k]
-        for b in range(a, N, tile):
-            Bm = full[b * k : (b + tile) * k]
-            na, nb = A.shape[0], Bm.shape[0]
-            out = S.view(-1)[: na * nb].view(na, nb)
-            torch.mm(A, Bm.t(), out=out)
+        Bm = full[b * k : (b + tile) * k]
+        na, nb = A.shape[0], Bm.shape[0]
+        out = S.view(-1)[: na * nb].view(na, nb)
+        torch.mm(A, Bm.t(), out=out)
+        if emeans_bidir:
+            call("fs_vote_both", out, na // k, nb // k, a, b, N, c, V, reverse)
+        else:
             call("fs_vote", out, k, nb, na // k, nb // k, a, b, N, c, V, ratio, maxd)
+    if emeans_bidir:
+        V = torch.minimum(V, reverse)
     return V + V.t()
 
 

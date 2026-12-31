@@ -1,6 +1,8 @@
+# Modified in this fork to include the Faiss e-means implementation.
 # .venv (Python 3.12): SfM benchmarks, COLMAP comparison, video preparation
 --extra-index-url https://download.pytorch.org/whl/cu126
 torch==2.7.1+cu126
+faiss-cpu==1.16.1
 numpy
 scipy
 pillow

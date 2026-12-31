@@ -1,3 +1,4 @@
+# Modified in this fork to enable e-means and bidirectional voting by default.
 import torch, numpy as np, math
 from types import SimpleNamespace as NS
 from . import frontend as F, backend as B
@@ -10,6 +11,7 @@ CFG = dict(
     KM=2048,  # of these the coarsest are matched
     KW=4096,  # features used when matching around weak links
     small=((1000, 8192, 4096), (500, 16384, 8192)),  # sets with at most so many pairs of photos: all pairs are matched, with at least K, KM features
+    emeans_bidir=True,  # e-means Top16 tiles, then the smaller directional vote count
     nbr=24,
     always=10,
     world=4.0,
@@ -206,10 +208,10 @@ def run(images, **kw):
         G = 1  # near-identical sizes (undistorted sets): one physical camera
     kp, desc, cnt = F.extract(images, C.K, peak=C.peak)
     T.lap("sift")
-    V = F.vote(desc, cnt)
     if every:
         pairs = torch.triu_indices(N, N, 1, device=DEV).t().int().contiguous()
     else:
+        V = F.vote(desc, cnt, emeans_bidir=C.emeans_bidir)
         pairs = F.select_pairs(V, C.nbr, C.minv, C.always)
     T.lap("vote")
     m, nm = F.match(desc, cnt, pairs, C.KM)

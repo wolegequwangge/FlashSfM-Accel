@@ -1,11 +1,13 @@
+// Modified in this fork to evaluate trial costs separately and invert point blocks in double precision.
 // Global positioning and bundle adjustment. One kernel evaluates residuals, eliminates points and scatters the
 // reduced camera system; one kernel back-substitutes and updates every parameter. Tracks are sorted by length so
 // that a warp processes tracks of equal cost (thread = track).
 #include "mat.h"
-DEV void inv3(const float *V, float *I) { // sym 00 01 02 11 12 22
-  float a = V[0], b = V[1], c = V[2], d = V[3], e = V[4], f = V[5];
-  float A = d * f - e * e, B = c * e - b * f, C = b * e - c * d;
-  float id = 1.f / (a * A + b * B + c * C);
+template <typename T>
+DEV void inv3(const float *V, T *I) { // sym 00 01 02 11 12 22
+  T a = V[0], b = V[1], c = V[2], d = V[3], e = V[4], f = V[5];
+  T A = d * f - e * e, B = c * e - b * f, C = b * e - c * d;
+  T id = T(1) / (a * A + b * B + c * C);
   I[0] = A * id;
   I[1] = B * id;
   I[2] = C * id;
@@ -13,9 +15,10 @@ DEV void inv3(const float *V, float *I) { // sym 00 01 02 11 12 22
   I[4] = (b * c - a * e) * id;
   I[5] = (a * d - b * b) * id;
 }
-DEV V3 smul(const float *I, V3 v) {
-  return {I[0] * v.x + I[1] * v.y + I[2] * v.z, I[1] * v.x + I[3] * v.y + I[4] * v.z,
-          I[2] * v.x + I[4] * v.y + I[5] * v.z};
+template <typename T>
+DEV V3 smul(const T *I, V3 v) {
+  return {float(I[0] * v.x + I[1] * v.y + I[2] * v.z), float(I[1] * v.x + I[3] * v.y + I[4] * v.z),
+          float(I[2] * v.x + I[4] * v.y + I[5] * v.z)};
 }
 #define ADD(p, v) atomicAdd(&(p), v)
 DEV V3 ld(const float *p, int i) {
@@ -250,6 +253,25 @@ API void fs_ba_mode(int m) {
   V3 cm = ld(C.c, im);                                                                                                 \
   Obs q;                                                                                                               \
   ba_obs(Rm, cm, C.intr[gi * C.ni], C.intr[gi * C.ni + 1], C.mode, ppof(C, im, gi), xy[o], x, s2, q);
+// Use the same projection, Cauchy loss and per-track reduction as k_ba.
+__global__ void k_ba_cost(const int *ptr, const int *oc, const float2 *xy, Cam C, const float *X,
+                          int nt, float s2, double *cost) {
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= nt)
+    return;
+  V3 x = ld(X, t);
+  float cs = 0;
+  for (int o = ptr[t]; o < ptr[t + 1]; o++) {
+    LOADCAM(o) cs += q.rho;
+  }
+  atomicAdd(cost, (double)cs);
+}
+API void fs_ba_cost(const int *ptr, const int *oc, const float2 *xy, const float *R, const float *c, const float *intr,
+                    const int *ci, const float2 *pp, const float *X, int nt, float scale, double *cost) {
+  CK(cudaMemsetAsync(cost, 0, sizeof(double)));
+  Cam C = {R, c, intr, ci, pp, g_mode & 1, g_mode & 2 ? 4 : 2};
+  k_ba_cost<<<(nt + 127) / 128, 128>>>(ptr, oc, xy, C, X, nt, scale * scale, cost);
+}
 #define NW (18 + 3 * NI)
 template <int NI>
 __global__ void k_ba(const int *__restrict__ ptr, const int *__restrict__ oc, const float2 *__restrict__ xy, Cam C,
@@ -304,7 +326,8 @@ __global__ void k_ba(const int *__restrict__ ptr, const int *__restrict__ oc, co
   V[0] += V[0] * lam + tr;
   V[3] += V[3] * lam + tr;
   V[5] += V[5] * lam + tr;
-  float I[6];
+  // Preserve precision through W * inv(V) for weak-parallax tracks.
+  double I[6];
   inv3(V, I);
   for (int i = 0; i < 6; i++)
     Vi[t * 9 + i] = I[i];

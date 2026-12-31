@@ -13,5 +13,13 @@ if ! $T/igs/bin/python -c 'import instantgs, simplejpeg' 2>/dev/null; then
 fi
 # GPU JPEG decoding (optional: without it, photos are decoded on the CPU, about 40 ms slower on garden)
 $T/igs/bin/python -m pip install -q --no-deps nvidia-nvimgcodec-cu12==0.10.1.12 nvidia-nvjpeg-cu12==12.4.0.76
-[ -x .venv/bin/python ] || { uv venv -q -p 3.12 .venv; VIRTUAL_ENV=$ROOT/.venv uv pip install -q -r requirements.txt; }
+# This fork needs e-means in both environments, including existing installs.
+FAISS=$(grep '^faiss-cpu==' requirements.txt)
+"$T/igs/bin/python" -m pip install -q "$FAISS"
+if [ -x .venv/bin/python ]; then
+  uv pip install -q --python .venv/bin/python "$FAISS"
+else
+  uv venv -q -p 3.12 .venv
+  VIRTUAL_ENV=$ROOT/.venv uv pip install -q -r requirements.txt
+fi
 ./build.sh; echo "setup done. Try: toolchain/igs/bin/python try_it.py"

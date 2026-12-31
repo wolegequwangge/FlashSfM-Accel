@@ -1,3 +1,4 @@
+// Modified in this fork to count both voting directions from one similarity tile.
 // Reductions over half-precision similarity tiles + union-find track building.
 #include "common.h"
 #include <cuda_fp16.h>
@@ -53,6 +54,35 @@ __global__ void k_vote(const uint16_t *S, int k, int stride, int ia, int ib, int
 API void fs_vote(const uint16_t *S, int k, int stride, int na, int nb, int ia, int ib, int N, const int *cnt,
                  int *votes, float ratio, float maxd) {
   k_vote<<<dim3((na * k + 7) / 8, nb), 256>>>(S, k, stride, ia, ib, nb, N, cnt, votes, ratio, maxd);
+}
+
+// Reverse votes from the same similarity tile. Eight warps split 512 source rows.
+__global__ void k_vote_columns(const uint16_t *S, int stride, int ia, int ib, int N, const int *cnt, int *reverse) {
+  const int a = ia + blockIdx.y, b = ib + blockIdx.x / 16;
+  if (b <= a)
+    return;
+  const int x = threadIdx.x, y = threadIdx.y, c = blockIdx.x * 32 + x;
+  const uint16_t *base = S + (blockIdx.y * 512 + y) * stride + c;
+  unsigned b1 = 0, b2 = 0;
+#pragma unroll 8
+  for (unsigned r = 0; r < 512; r += 8)
+    TOP2((unsigned(base[r * stride]) << 16) | (r + y));
+  __shared__ unsigned top[16][32];
+  top[2 * y][x] = b1;
+  top[2 * y + 1][x] = b2;
+  __syncthreads();
+  if (y || c % 512 >= cnt[b])
+    return;
+#pragma unroll
+  for (int i = 2; i < 16; ++i)
+    TOP2(top[i][x]);
+  if (accept(b1, b2, .8f, .7f))
+    atomicAdd(&reverse[a * N + b], 1);
+}
+
+API void fs_vote_both(const uint16_t *S, int na, int nb, int ia, int ib, int N, const int *cnt, int *forward, int *reverse) {
+  fs_vote(S, 512, nb * 512, na, nb, ia, ib, N, cnt, forward, .8f, .7f);
+  k_vote_columns<<<dim3(nb * 16, na), dim3(32, 8)>>>(S, nb * 512, ia, ib, N, cnt, reverse);
 }
 
 // full matching: ratio test per row; column conflicts resolved by keeping the most similar row

@@ -1,5 +1,35 @@
 # FlashSfM
 
+## SfM acceleration v1
+
+This fork of [FlashSfM](https://github.com/harryzhangzhx/FlashSfM/tree/eefa597536ebf11c272cc613cd42bde6b11905ae)
+changes pair selection and bundle adjustment. The paper, figures and results below describe the upstream implementation.
+
+For SfM alone, clone this branch and use a Python environment with CUDA-enabled PyTorch and a compatible CUDA compiler.
+The following commands assume an RTX 3060, PyTorch 2.7.1+cu126 and CUDA 12.6.
+
+```sh
+git clone --branch sfm-accel-v1 https://github.com/wolegequwangge/FlashSfM.git
+cd FlashSfM
+python -m pip install numpy pillow simplejpeg==1.10.1 faiss-cpu==1.16.1
+NVCC=nvcc CUDA_ARCH=sm_86 bash build.sh
+PYTHONPATH=. python verify/ba.py
+PYTHONPATH=. python verify/vote.py
+```
+
+For an RTX 5090, we used PyTorch 2.8.0+cu128, CUDA 13.0 and `CUDA_ARCH=sm_120`. Use a fresh build directory when
+switching GPU architectures. For an existing install, add the Faiss dependency and rebuild the CUDA library.
+Install `opencv-python-headless` for non-JPEG photos.
+
+Use the [camera-only example](#use) below. By default, `pipeline.run` uses e-means to select candidate blocks of
+eight images, retaining nearby blocks and the union of each block's top 16 distant neighbors. For each candidate
+image pair it uses the smaller of the two directional vote counts for ranking. Small scenes can bypass pruning.
+Pass `emeans_bidir=False` to restore the original voting path. Both settings use the optimized BA solver, which
+reuses the linearization after rejected steps and solves only for free parameters. The separate
+`photo_collections.run` entry point retains its own voting path.
+
+## Upstream project
+
 **From photos to camera poses in a fraction of a second, and to a trained 3D Gaussian Splatting model in about one second.**
 
 Hao Xuan Zhang<sup>1,2</sup> · Zhengbo Zou<sup>2</sup>
@@ -79,7 +109,7 @@ You need Linux, an NVIDIA GPU (RTX 30-series or newer, tested on an RTX 4090 wit
 
 **1. Get the code**, including InstantGS:
 
-    git clone --recursive https://github.com/harryzhangzhx/FlashSfM.git
+    git clone --recursive --branch sfm-accel-v1 https://github.com/wolegequwangge/FlashSfM.git
     cd FlashSfM
 
 **2. Install.** Everything goes into this folder; nothing on the system is changed, and no system CUDA is needed:

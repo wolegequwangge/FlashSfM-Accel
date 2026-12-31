@@ -1,3 +1,4 @@
+# Modified in this fork to reuse accepted BA linearizations and solve for free parameters.
 """Verified pairs -> rotations -> tracks -> global positioning -> bundle adjustment."""
 
 import torch, numpy as np, ctypes
@@ -162,13 +163,22 @@ def n_dense(tr, cut, cap):
     return min(int((tr.len > cut).sum()), cap)
 
 
-def solve(S, rhs, diag, lam, eps=1e-8):
-    n = S.shape[0]
+def solve(S, rhs, diag, lam, eps=1e-8, free=None, check=False):
+    # Keep the full diagonal mean (including ones for constrained variables).
     s = torch.rsqrt(diag + eps * diag.mean() + 1e-20)
+    if free is not None:
+        # Only the lower triangle is valid. Keep the free indices in order.
+        S = S[free[:, None], free]
+        rhs, s = rhs[free], s[free]
     A = S * s[:, None] * s[None]
     A.diagonal().add_(lam + 1e-6)
     L, info = torch.linalg.cholesky_ex(A)
-    return torch.cholesky_solve((rhs * s)[:, None], L)[:, 0] * s, info
+    if check and int(info) != 0:
+        return None, info
+    dx = torch.cholesky_solve((rhs * s)[:, None], L)[:, 0] * s
+    if free is not None:
+        dx = torch.zeros_like(diag).index_copy_(0, free, dx)
+    return dx, info
 
 
 def bearings(tr, R, intr, ci, pp):
@@ -396,84 +406,61 @@ def bundle_adjust(
     I = intr.shape[1]
     n = 6 * N + I * G
     nt = tr.nt
-    B = [
-        [
-            torch.empty(n, n, device=DEV),
-            torch.empty(n, device=DEV),
-            torch.empty(n, device=DEV),
-            torch.empty(tr.no, 18 + 3 * I, device=DEV),
-            torch.empty(nt, 9, device=DEV),
-        ]
-        for _ in range(2)
-    ]
+    # Only accepted states need a linearization. On rejection reuse this one.
+    S = torch.empty(n, n, device=DEV)
+    rhs = torch.empty(n, device=DEV)
+    diag = torch.empty(n, device=DEV)
+    W = torch.empty(tr.no, 18 + 3 * I, device=DEV)
+    Vi = torch.empty(nt, 9, device=DEV)
     cost = torch.zeros(1, dtype=torch.float64, device=DEV)
-    nd = n_dense(tr, 10, 6144)
-    Z = torch.empty(n, 3 * nd, device=DEV)
     st = (R, c, intr, X)
-    best, cur, h = None, 0, []
-    fixed = ([6 * N + I * g + 1 for g in range(G)] if fix_k else []) + (
-        [6 * N + I * g for g in range(G)] if fix_f else []
-    )
-    if fix_R:
-        fixed = (torch.arange(N, device=DEV)[:, None] * 6 + torch.arange(3, device=DEV)).reshape(-1).tolist() + fixed
-    if fixed:
-        fixed = torch.tensor(fixed, device=DEV)
+    best, h = None, []
+    free = None
+    if fix_R or fix_k or fix_f:
+        fixed = torch.zeros(n, dtype=torch.bool, device=DEV)
+        if fix_R:
+            fixed[:6 * N].view(N, 6)[:, :3] = True
+        if fix_f:
+            fixed[6 * N::I] = True
+        if fix_k:
+            fixed[6 * N + 1::I] = True
+        free = (~fixed).nonzero().flatten()
     for it in range(iters + 1):
-        S, rhs, diag, W, Vi = B[1 - cur]
-        call(
-            "fs_ba_build",
-            tr.ptr,
-            tr.img,
-            tr.xy,
-            st[0],
-            st[1],
-            st[2],
-            ci,
-            pp,
-            st[3],
-            nt,
-            N,
-            n,
-            lam,
-            float(scale),
-            S,
-            rhs,
-            diag,
-            W,
-            Vi,
-            cost,
-            Z,
-            nd,
-        )
-        if nd:
-            S.addmm_(Z, Z.t(), alpha=-1)
+        args = (tr.ptr, tr.img, tr.xy, st[0], st[1], st[2], ci, pp, st[3], nt)
+        call("fs_ba_cost", *args, float(scale), cost)
         e = cost.item()
         if prior is not None:
             dv = torch.stack([st[2][:, 0].log() - prior[0][:, 0], st[2][:, 1] - prior[0][:, 1]], 1)
             z = slice(6 * N, n)
             e += float((prior[1] * dv * dv).sum())
-            S.diagonal()[z] += prior[1].reshape(-1)
-            diag[z] += prior[1].reshape(-1)
-            rhs[z] -= (prior[1] * dv).reshape(-1)
         if best is None or e < best:
             done = best is not None and best - e < tol * best
             h.append(e)
-            best, acc, cur = e, st, 1 - cur
-            lam = max(lam / 5, 1e-8)
-            if done:
+            best, acc = e, st
+            if done or it == iters:
                 break
+            # nd=0 accumulates observed blocks directly for every track. Keep
+            # the original point damping before decreasing the camera damping.
+            call("fs_ba_build", *args, N, n, lam, float(scale), S, rhs, diag, W, Vi, cost, None, 0)
+            if prior is not None:
+                S.diagonal()[z] += prior[1].reshape(-1)
+                diag[z] += prior[1].reshape(-1)
+                rhs[z] -= (prior[1] * dv).reshape(-1)
+            if free is not None:
+                diag.masked_fill_(fixed, 1)
+            lam = max(lam / 5, 1e-8)
         else:
+            if it == iters:
+                break
             lam = min(lam * 10, 1e3)
-        if it == iters:
-            break
-        S, rhs, diag, W, Vi = B[cur]
-        if len(fixed):
-            S[fixed, :] = 0
-            S[:, fixed] = 0
-            S[fixed, fixed] = 1
-            rhs[fixed] = 0
-            diag[fixed] = 1
-        dx, info = solve(S, rhs, diag, lam)
+        # A partial factor is unusable. Carry the actual damping into the next LM decision.
+        while True:
+            dx, info = solve(S, rhs, diag, lam, free=free, check=True)
+            if dx is not None:
+                break
+            if lam >= 1e3:
+                raise torch.linalg.LinAlgError(f"BA Cholesky failed at pivot {int(info)}")
+            lam = min(max(10 * lam, 1e-6), 1e3)
         dx = dx.contiguous()
         s2 = [torch.empty_like(a) for a in acc]
         call("fs_ba_update", tr.ptr, tr.img, ci, nt, N, G, dx, W, Vi, *acc, *s2)
