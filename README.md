@@ -3,7 +3,67 @@
 ## SfM acceleration v1
 
 This fork of [FlashSfM](https://github.com/harryzhangzhx/FlashSfM/tree/eefa597536ebf11c272cc613cd42bde6b11905ae)
-changes pair selection and bundle adjustment. The paper, figures and results below describe the upstream implementation.
+changes pair selection and bundle adjustment (BA). The [upstream project](#upstream-project) section contains the
+original paper and its results.
+
+### RTX 5090 results
+
+On four Zip-NeRF scenes (6,109 photos), the two changes cut SfM time from **22.03 s to 12.93 s** (1.70× speedup).
+London accounted for the largest time saving. We registered 104 more photos there on average and cut the time
+from 7.55 s to 3.87 s.
+
+| Configuration | SfM (s) | Time saved | Registered | AUC@1° | AUC@5° | Shared AUC@5° |
+|---|---:|---:|---:|---:|---:|---:|
+| Upstream (`eefa597`) | 22.034 | 0% | 5,931.0 | 83.23 | 92.57 | 97.31 |
+| e-means + bidirectional voting | 19.086 | 13.38% | 6,051.2 | 85.03 | 95.43 | 97.18 |
+| Optimized BA | 16.730 | 24.07% | 5,940.6 | 83.86 | 92.93 | **97.53** |
+| Both (default) | **12.932** | **41.31%** | **6,053.6** | **85.15** | **95.64** | 97.28 |
+
+The [pose metric](flashsfm/evalpose.py) counts a pair as a failure if either photo is unregistered. Across all
+photos, AUC@5° rose from 92.57% to 95.64%. On the 5,808 photos that registered in every run of their scene,
+it changed little, from 97.31% to 97.28%.
+
+<details>
+<summary>Results by scene and timing protocol</summary>
+
+Each cell gives the median SfM time in seconds and the mean AUC@5° in percent.
+
+| Scene | Photos | Upstream | e-means + bidirectional voting | Optimized BA | Both |
+|---|---:|---:|---:|---:|---:|
+| NYC | 990 | 2.706 / 97.58 | 1.919 / 97.51 | 2.383 / 97.33 | 1.965 / 97.75 |
+| London | 1,874 | 7.547 / 82.61 | 6.476 / 92.44 | 5.189 / 84.46 | 3.870 / 93.03 |
+| Alameda | 1,734 | 6.293 / 96.13 | 5.717 / 97.60 | 4.646 / 96.21 | 3.423 / 97.50 |
+| Berlin | 1,511 | 5.489 / 93.98 | 4.976 / 94.17 | 4.513 / 93.74 | 3.675 / 94.27 |
+
+We used the `fastest` preset on one RTX 5090. All four configurations used full-resolution images, including
+Berlin at 4000 × 2280 (`Images(..., limit=4001)`). We warmed up each configuration on the full scene, then
+rotated the run order over five rounds per scene. An interruption in Alameda required a second warm-up.
+We kept all 80 timed runs.
+
+The [timer](benchmarks/sfm/ours.py) starts after image decoding and stops when the GPU finishes SfM.
+Each run extracts SIFT features from scratch. Runs with e-means also include vocabulary training and block
+selection. We excluded file output and pose evaluation.
+
+We sum the four scene medians for time and the four scene means for registered photos. For relative pose
+AUC (%), we average the five runs per scene and give each scene equal weight. The second row uses e-means
+and bidirectional voting with the upstream BA solver. Set `emeans_bidir=False` on this branch for the third row.
+
+</details>
+
+<details>
+<summary>RTX 3060 results with the same optimized BA solver</summary>
+
+On the same four scenes, enabling e-means and bidirectional voting reduced SfM time from **96.62 s to 74.80 s**
+(22.58%). We ran each configuration three times per scene and summed the mean times. This test used a
+224-photo warm-up and smaller SIFT batches for Berlin.
+
+Mean AUC@5° rose from 89.01% to 95.53%. One London run with the original voting method scored 46.15%,
+well below the other two runs (81.79% and 83.35%). Taking the median AUC@5° per scene before averaging
+gave 91.84% and 95.49%, respectively.
+
+</details>
+
+### Build and run SfM
 
 For SfM alone, clone this branch and use a Python environment with CUDA-enabled PyTorch and a compatible CUDA compiler.
 The following commands assume an RTX 3060, PyTorch 2.7.1+cu126 and CUDA 12.6.
