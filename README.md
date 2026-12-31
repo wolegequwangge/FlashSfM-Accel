@@ -1,4 +1,4 @@
-# FlashSfM
+# FlashSfM-Accel
 
 ## SfM acceleration v1
 
@@ -69,8 +69,8 @@ For SfM alone, clone this branch and use a Python environment with CUDA-enabled 
 The following commands assume an RTX 3060, PyTorch 2.7.1+cu126 and CUDA 12.6.
 
 ```sh
-git clone --branch sfm-accel-v1 https://github.com/wolegequwangge/FlashSfM.git
-cd FlashSfM
+git clone --branch sfm-accel-v1 https://github.com/wolegequwangge/FlashSfM-Accel.git
+cd FlashSfM-Accel
 python -m pip install numpy pillow simplejpeg==1.10.1 faiss-cpu==1.16.1
 NVCC=nvcc CUDA_ARCH=sm_86 bash build.sh
 PYTHONPATH=. python verify/ba.py
@@ -169,8 +169,8 @@ You need Linux, an NVIDIA GPU (RTX 30-series or newer, tested on an RTX 4090 wit
 
 **1. Get the code**, including InstantGS:
 
-    git clone --recursive --branch sfm-accel-v1 https://github.com/wolegequwangge/FlashSfM.git
-    cd FlashSfM
+    git clone --recursive --branch sfm-accel-v1 https://github.com/wolegequwangge/FlashSfM-Accel.git
+    cd FlashSfM-Accel
 
 **2. Install.** Everything goes into this folder; nothing on the system is changed, and no system CUDA is needed:
 
